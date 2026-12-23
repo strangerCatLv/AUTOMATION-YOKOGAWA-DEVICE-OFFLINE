@@ -32,6 +32,8 @@ DEFAULT_KEY_RULES: List[Tuple[str, str]] = [
     ("GX", "BatteryVoltage"),
 ]
 
+ALLOWED_KEYS = {key for _, key in DEFAULT_KEY_RULES}
+
 
 @dataclass
 class Config:
@@ -39,7 +41,6 @@ class Config:
     tb_user: str
     tb_pass: str
     profile_ids: List[str]
-    telemetry_key: str
     key_overrides: Dict[str, str]
     status_value_triggers_down: bool
     offline_threshold_seconds: int
@@ -105,7 +106,6 @@ class Config:
             tb_user=os.environ["TB_USER"].strip(),
             tb_pass=os.environ["TB_PASS"],
             profile_ids=profiles,
-            telemetry_key=os.getenv("TELEMETRY_KEY", "acPT").strip(),
             key_overrides=key_overrides,
             status_value_triggers_down=status_triggers,
             offline_threshold_seconds=threshold,
@@ -123,17 +123,17 @@ class Config:
         )
 
 
-def resolve_telemetry_key(device_id: str, device_name: str, cfg: Config) -> str:
-    if device_id in cfg.key_overrides:
+def resolve_telemetry_key(device_id: str, device_name: str, cfg: Config) -> Optional[str]:
+    if device_id in cfg.key_overrides and cfg.key_overrides[device_id] in ALLOWED_KEYS:
         return cfg.key_overrides[device_id]
-    if device_name in cfg.key_overrides:
+    if device_name in cfg.key_overrides and cfg.key_overrides[device_name] in ALLOWED_KEYS:
         return cfg.key_overrides[device_name]
 
     upper_name = device_name.upper()
     for prefix, key in DEFAULT_KEY_RULES:
         if upper_name.startswith(prefix.upper()):
             return key
-    return cfg.telemetry_key
+    return None
 
 
 class ThingsBoardClient:
@@ -279,7 +279,9 @@ def format_iso_wib(dt: datetime.datetime) -> str:
 def build_groups_index(devices_state: Dict[str, Dict[str, Any]]) -> Dict[str, List[str]]:
     groups: Dict[str, List[str]] = {}
     for dev_id, entry in devices_state.items():
-        key = entry.get("key_used") or "unknown"
+        key = entry.get("key_used")
+        if key not in ALLOWED_KEYS:
+            continue
         groups.setdefault(key, []).append(dev_id)
     for key in groups:
         groups[key].sort(key=lambda did: (devices_state[did].get("name") or did).lower())
@@ -337,7 +339,7 @@ def build_down_message(
     detail = (
         f"Status telemetri {key_used} bernilai {last_val}."
         if reason == "STATUS_OFFLINE"
-        else f"Device tidak mengirim data {key_used} lebih dari {minutes} menit."
+        else f"Data {key_used} tidak update lebih dari {minutes} menit."
     )
     return (
         "🚨 YOKOGAWA DEVICE DOWN 🚨 \n\n"
@@ -446,11 +448,20 @@ def evaluate_and_notify(cfg: Config, client: ThingsBoardClient, state: Dict[str,
     now_ms = int(now_dt.timestamp() * 1000)
     threshold_ms = cfg.offline_threshold_seconds * 1000
 
+    state_changed = False
     tasks: List[Tuple[Dict[str, str], str, bool, str]] = []
+
     for dev in devices:
         dev_id = dev["id"]
-        prev = state.get(dev_id, {})
         key_used = resolve_telemetry_key(dev_id, dev["name"], cfg)
+        if key_used is None:
+            if dev_id in state:
+                del state[dev_id]
+                state_changed = True
+            logger.debug("Skipping unmapped device %s (%s)", dev["name"], dev_id)
+            continue
+
+        prev = state.get(dev_id, {})
         prev_site = prev.get("site_name", "-")
         prev_site_ts = int(prev.get("site_checked_at_ms", 0) or 0)
         need_site_refresh = (prev_site == "-") or ((now_ms - prev_site_ts) >= cfg.site_cache_ttl_seconds * 1000)
@@ -470,7 +481,6 @@ def evaluate_and_notify(cfg: Config, client: ThingsBoardClient, state: Dict[str,
                 logger.error("Failed fetching telemetry for %s (%s): %s", dev["name"], dev["id"], exc)
 
     snapshots.sort(key=lambda x: x["name"].lower())
-    state_changed = False
 
     for snap in snapshots:
         dev_id = snap["id"]
@@ -479,15 +489,23 @@ def evaluate_and_notify(cfg: Config, client: ThingsBoardClient, state: Dict[str,
         metric_kind = "status" if key_used in STATUS_KEYS else "numeric"
 
         prev = state.get(dev_id, {})
+        is_first_seen = not bool(prev)
         site_name = snap["site_name"] if snap["site_name"] != "-" else prev.get("site_name", "-")
         site_checked_at_ms = now_ms if snap["site_refreshed"] else int(prev.get("site_checked_at_ms", 0) or 0)
 
         prev_last_ts_ms = prev.get("last_ts_ms")
         prev_last_val = prev.get("last_value")
         prev_alerted_down = bool(prev.get("alerted_down", False))
+        prev_alerted_ts_ms = prev.get("last_alerted_ts_ms")
 
-        effective_ts_ms = snap["last_ts_ms"] if snap["last_ts_ms"] is not None else prev_last_ts_ms
-        effective_val = snap["last_value"] if snap["last_value"] is not None else prev_last_val
+        fetched_ts_ms = snap["last_ts_ms"]
+        fetched_val = snap["last_value"]
+
+        effective_ts_ms = fetched_ts_ms if fetched_ts_ms is not None else prev_last_ts_ms
+        effective_val = fetched_val if fetched_val is not None else prev_last_val
+
+        ts_changed = (fetched_ts_ms is not None) and (fetched_ts_ms != prev_last_ts_ms)
+        ts_advanced = (fetched_ts_ms is not None) and (prev_last_ts_ms is None or fetched_ts_ms > prev_last_ts_ms)
 
         is_stale = True if effective_ts_ms is None else ((now_ms - effective_ts_ms) > threshold_ms)
         val_is_offline = (
@@ -498,6 +516,44 @@ def evaluate_and_notify(cfg: Config, client: ThingsBoardClient, state: Dict[str,
         )
         is_down = is_stale or val_is_offline
         reason = "STATUS_OFFLINE" if val_is_offline else "STALE_TELEMETRY"
+
+        alerted_down = prev_alerted_down
+        last_alerted_ts_ms = prev_alerted_ts_ms
+        down_alerted_at_wib = prev.get("down_alerted_at_wib")
+        up_alerted_at_wib = prev.get("up_alerted_at_wib")
+
+        if is_first_seen:
+            alerted_down = is_down
+            if is_down and effective_ts_ms is not None:
+                last_alerted_ts_ms = effective_ts_ms
+                down_alerted_at_wib = format_iso_wib(now_dt)
+            state_changed = True
+        else:
+            if is_down and (ts_changed or not prev_alerted_down) and (effective_ts_ms != prev_alerted_ts_ms):
+                msg = build_down_message(
+                    name, site_name, key_used, effective_val, effective_ts_ms, cfg.offline_threshold_seconds, reason
+                )
+                logger.warning(
+                    "DEVICE DOWN: %s (%s) key=%s val=%s last_ts=%s",
+                    name,
+                    site_name,
+                    key_used,
+                    effective_val,
+                    format_down_time_wib(effective_ts_ms) if effective_ts_ms is not None else None,
+                )
+                dispatch_alert(cfg, msg)
+                alerted_down = True
+                last_alerted_ts_ms = effective_ts_ms
+                down_alerted_at_wib = format_iso_wib(now_dt)
+                state_changed = True
+
+            elif not is_down and prev_alerted_down and ts_advanced:
+                msg = build_up_message(name, site_name, key_used, effective_val, now_dt)
+                logger.info("DEVICE UP: %s (%s) key=%s back_at=%s", name, site_name, key_used, format_iso_wib(now_dt))
+                dispatch_alert(cfg, msg)
+                alerted_down = False
+                up_alerted_at_wib = format_iso_wib(now_dt)
+                state_changed = True
 
         new_entry: Dict[str, Any] = {
             "name": name,
@@ -510,36 +566,13 @@ def evaluate_and_notify(cfg: Config, client: ThingsBoardClient, state: Dict[str,
             "last_ts_ms": effective_ts_ms,
             "last_telemetry_wib": format_down_time_wib(effective_ts_ms) if effective_ts_ms is not None else None,
             "status": "OFFLINE" if is_down else "ONLINE",
-            "alerted_down": prev_alerted_down,
+            "alerted_down": alerted_down,
+            "last_alerted_ts_ms": last_alerted_ts_ms,
         }
-        for keep_key in ("down_alerted_at_wib", "up_alerted_at_wib"):
-            if keep_key in prev:
-                new_entry[keep_key] = prev[keep_key]
-
-        if is_down and not prev_alerted_down:
-            msg = build_down_message(
-                name, site_name, key_used, effective_val, effective_ts_ms, cfg.offline_threshold_seconds, reason
-            )
-            logger.warning(
-                "DEVICE DOWN: %s (%s) key=%s val=%s last_ts=%s",
-                name,
-                site_name,
-                key_used,
-                effective_val,
-                new_entry["last_telemetry_wib"],
-            )
-            dispatch_alert(cfg, msg)
-            new_entry["alerted_down"] = True
-            new_entry["down_alerted_at_wib"] = format_iso_wib(now_dt)
-            state_changed = True
-
-        elif not is_down and prev_alerted_down:
-            msg = build_up_message(name, site_name, key_used, effective_val, now_dt)
-            logger.info("DEVICE UP: %s (%s) key=%s back_at=%s", name, site_name, key_used, format_iso_wib(now_dt))
-            dispatch_alert(cfg, msg)
-            new_entry["alerted_down"] = False
-            new_entry["up_alerted_at_wib"] = format_iso_wib(now_dt)
-            state_changed = True
+        if down_alerted_at_wib:
+            new_entry["down_alerted_at_wib"] = down_alerted_at_wib
+        if up_alerted_at_wib:
+            new_entry["up_alerted_at_wib"] = up_alerted_at_wib
 
         if prev != new_entry:
             state[dev_id] = new_entry
@@ -557,9 +590,9 @@ def run_service(cfg: Config) -> None:
     last_check_at: float = 0.0
 
     logger.info(
-        "Starting telemetry monitor (profiles=%s, default_key=%s, threshold=%ss, check_interval=%ss, state=%s)...",
+        "Starting telemetry monitor (profiles=%s, rules=%s, threshold=%ss, check_interval=%ss, state=%s)...",
         cfg.profile_ids,
-        cfg.telemetry_key,
+        DEFAULT_KEY_RULES,
         cfg.offline_threshold_seconds,
         cfg.check_interval,
         cfg.state_file,
